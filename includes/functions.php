@@ -39,15 +39,17 @@ function getCategories(PDO $pdo) {
 function createOrder(PDO $pdo, int $customerId, string $deliveryAddress, array $cartItems) {
     $pdo->beginTransaction();
     try {
-        // 1. Validate stock and work out the total
+        // 1. Look up current prices and work out the total.
+        // NOTE: this no longer checks stock — that check used to happen here,
+        // against a value read before the transaction had committed anything,
+        // which is exactly what let two simultaneous checkouts both pass the
+        // check for the same last unit of stock. The real check now happens
+        // atomically in step 3, at the moment of the write.
         $total = 0;
         foreach ($cartItems as $item) {
             $product = getProductById($pdo, $item['id']);
             if (!$product) {
                 throw new Exception("Product #{$item['id']} no longer exists.");
-            }
-            if ($product['quantity_available'] < $item['qty']) {
-                throw new Exception("Not enough stock for {$product['name']}.");
             }
             $total += $product['price'] * $item['qty'];
         }
@@ -59,18 +61,31 @@ function createOrder(PDO $pdo, int $customerId, string $deliveryAddress, array $
         $stmt->execute([$customerId, $total, $deliveryAddress]);
         $orderId = $pdo->lastInsertId();
 
-        // 3. Add order items and deduct stock
+        // 3. Add order items and atomically check-and-deduct stock.
+        // The WHERE clause re-checks quantity_available at the instant of the
+        // write, not against a value read earlier — so a second, concurrent
+        // checkout for the same product can no longer slip past a stock
+        // check that's already gone stale by the time it runs.
         $itemStmt  = $pdo->prepare(
             "INSERT INTO order_items (order_id, product_id, quantity, price_at_order) VALUES (?, ?, ?, ?)"
         );
         $stockStmt = $pdo->prepare(
-            "UPDATE products SET quantity_available = quantity_available - ? WHERE id = ?"
+            "UPDATE products
+             SET quantity_available = quantity_available - ?
+             WHERE id = ? AND quantity_available >= ?"
         );
 
         foreach ($cartItems as $item) {
             $product = getProductById($pdo, $item['id']);
             $itemStmt->execute([$orderId, $item['id'], $item['qty'], $product['price']]);
-            $stockStmt->execute([$item['qty'], $item['id']]);
+
+            $stockStmt->execute([$item['qty'], $item['id'], $item['qty']]);
+            if ($stockStmt->rowCount() === 0) {
+                // Either the product vanished, or someone else just took the
+                // remaining stock between step 1 and now. Either way, this
+                // whole order rolls back below — nothing partial is saved.
+                throw new Exception("Not enough stock for {$product['name']}.");
+            }
         }
 
         $pdo->commit();
